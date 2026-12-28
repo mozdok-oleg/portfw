@@ -5,7 +5,7 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
-PemainAfterExit=yes
+RemainAfterExit=yes
 EnvironmentFile=-/etc/portfw/portfw.env
 ExecStart=/usr/local/bin/portfw-restore.sh
 
