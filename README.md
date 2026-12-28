@@ -59,5 +59,14 @@ bash uninstall.sh
 
 - Linux с systemd
 - iptables
+- flock (util-linux)
 - whiptail
 - root права
+
+## Проверка восстановления
+
+```bash
+python3 -B -m unittest discover -s tests -v
+```
+
+Для тестов нужны Python 3, Bash и flock. Тесты подставляют имитацию iptables и используют временные файлы.

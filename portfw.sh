@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-RULES_DB="${RULES_DB:-/etc/portfw/rules.db}"
+source "$(dirname "${BASH_SOURCE[0]}")/portfw-restore.sh"
 IPTABLES_SAVE_FILE="${IPTABLES_SAVE_FILE:-/etc/iptables/rules.v4}"
 
 need_root() { [ "$(id -u)" -eq 0 ] || { echo "Запустите от root"; exit 1; }; }
@@ -36,24 +36,12 @@ select_interface() {
   whiptail --menu "$title" 16 60 8 "${menu_items[@]}" 3>&1 1>&2 2>&3
 }
 
-add_rule_iptable() {
-  local proto="$1" in_if="$2" out_if="$3" src_ip="$4" dst_ip="$5" in_port="$6" dst_port="$7"
-  iptables -t nat -A PREROUTING -i "$in_if" -p "$proto" --dport "$in_port" -j DNAT --to-destination "${dst_ip}:${dst_port}"
-  iptables -A FORWARD -i "$in_if" -o "$out_if" -p "$proto" -d "$dst_ip" --dport "$dst_port" -m conntrack --ctstate NEW,ESTABLISHED,RELATED -j ACCEPT
-  iptables -A FORWARD -i "$out_if" -o "$in_if" -p "$proto" -s "$dst_ip" --sport "$dst_port" -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT
-  if [ -n "$src_ip" ]; then
-    iptables -t nat -A POSTROUTING -o "$out_if" -p "$proto" -d "$dst_ip" --dport "$dst_port" -j SNAT --to-source "$src_ip"
-  else
-    iptables -t nat -A POSTROUTING -o "$out_if" -p "$proto" -d "$dst_ip" --dport "$dst_port" -j MASQUERADE
-  fi
-}
-
 append_db() {
   local id="$1" in_if="$2" out_if="$3" src_ip="$4" dst_ip="$5" in_port="$6" dst_port="$7" mode="$8"
   printf '%s|%s|%s|%s|%s|%s|%s|%s|%s\n' "$id" "$(date '+%F %T')" "$in_if" "$out_if" "$src_ip" "$dst_ip" "$in_port" "$dst_port" "$mode" >> "$RULES_DB"
 }
 
-add_rule_menu() {
+add_rule_menu() (
   local in_if out_if src_ip dst_ip in_port dst_port mode id
   
   in_if=$(select_interface "Выберите входящий интерфейс:") || return
@@ -64,22 +52,16 @@ add_rule_menu() {
   dst_port=$(whiptail --inputbox "Порт назначения:" 12 78 3>&1 1>&2 2>&3) || return
   mode=$(whiptail --menu "Протокол:" 12 60 3 "tcp" "Только TCP" "udp" "Только UDP" "both" "TCP и UDP" 3>&1 1>&2 2>&3) || return
   
+  lock_portfw
   enable_forwarding
   id="$(next_id)"
   
-  case "$mode" in
-    tcp) add_rule_iptable tcp "$in_if" "$out_if" "$src_ip" "$dst_ip" "$in_port" "$dst_port" ;;
-    udp) add_rule_iptable udp "$in_if" "$out_if" "$src_ip" "$dst_ip" "$in_port" "$dst_port" ;;
-    both)
-      add_rule_iptable tcp "$in_if" "$out_if" "$src_ip" "$dst_ip" "$in_port" "$dst_port"
-      add_rule_iptable udp "$in_if" "$out_if" "$src_ip" "$dst_ip" "$in_port" "$dst_port"
-      ;;
-  esac
+  for_protocol_rules ensure_rule "$mode" "$in_if" "$out_if" "$src_ip" "$dst_ip" "$in_port" "$dst_port"
   
   append_db "$id" "$in_if" "$out_if" "$src_ip" "$dst_ip" "$in_port" "$dst_port" "$mode"
   persist_rules
   whiptail --msgbox "Правило #$id добавлено." 8 40
-}
+)
 
 show_rules() {
   [ -s "$RULES_DB" ] || { whiptail --msgbox "Нет правил." 8 30; return; }
@@ -89,46 +71,45 @@ show_rules() {
   rm -f "$tmp"
 }
 
-delete_rule() {
+remember_rule() {
+  local key
+  printf -v key '%q ' "$@"
+  remaining_rules["$key"]=1
+}
+
+delete_unused_rule() {
+  local table="$1" chain="$2" key
+  printf -v key '%q ' "$@"
+  [[ ${remaining_rules[$key]+present} ]] && return 0
+  shift 2
+  iptables -w 5 -t "$table" -D "$chain" "$@" 2>/dev/null || true
+}
+
+delete_rule() (
   [ -s "$RULES_DB" ] || { whiptail --msgbox "Нет правил." 8 30; return; }
-  local del_id line
+  local del_id line tmp id ts in_if out_if src_ip dst_ip in_port dst_port mode
+  local -A remaining_rules=()
   del_id=$(whiptail --inputbox "ID правила для удаления:" 10 40 3>&1 1>&2 2>&3) || return
+  lock_portfw
   line="$(awk -F'|' -v id="$del_id" '$1==id{print; exit}' "$RULES_DB")" || true
   [ -n "$line" ] || { whiptail --msgbox "ID не найден." 8 30; return; }
   IFS='|' read -r id ts in_if out_if src_ip dst_ip in_port dst_port mode <<< "$line"
-  for proto in tcp udp; do
-    [ "$mode" = "both" ] || [ "$mode" = "$proto" ] || continue
-    iptables -t nat -D PREROUTING -i "$in_if" -p "$proto" --dport "$in_port" -j DNAT --to-destination "${dst_ip}:${dst_port}" 2>/dev/null || true
-    iptables -D FORWARD -i "$in_if" -o "$out_if" -p "$proto" -d "$dst_ip" --dport "$dst_port" -m conntrack --ctstate NEW,ESTABLISHED,RELATED -j ACCEPT 2>/dev/null || true
-    iptables -D FORWARD -i "$out_if" -o "$in_if" -p "$proto" -s "$dst_ip" --sport "$dst_port" -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT 2>/dev/null || true
-    if [ -n "$src_ip" ]; then
-      iptables -t nat -D POSTROUTING -o "$out_if" -p "$proto" -d "$dst_ip" --dport "$dst_port" -j SNAT --to-source "$src_ip" 2>/dev/null || true
-    else
-      iptables -t nat -D POSTROUTING -o "$out_if" -p "$proto" -d "$dst_ip" --dport "$dst_port" -j MASQUERADE 2>/dev/null || true
-    fi
-  done
-  tmp="$(mktemp)"
+  tmp="$(mktemp -- "${RULES_DB}.XXXXXX")"
+  trap 'rm -f -- "$tmp"' EXIT
   awk -F'|' -v id="$del_id" '$1!=id' "$RULES_DB" > "$tmp"
-  mv "$tmp" "$RULES_DB"
+  for_db_rules remember_rule "$tmp"
+  for_protocol_rules delete_unused_rule "$mode" "$in_if" "$out_if" "$src_ip" "$dst_ip" "$in_port" "$dst_port"
+  mv -- "$tmp" "$RULES_DB"
   persist_rules
   whiptail --msgbox "Удалено." 8 30
-}
+)
 
-restore_all() {
+restore_all() (
   [ -s "$RULES_DB" ] || return 0
-  while IFS='|' read -r id ts in_if out_if src_ip dst_ip in_port dst_port mode; do
-    [ -n "${id:-}" ] || continue
-    case "$mode" in
-      tcp) add_rule_iptable tcp "$in_if" "$out_if" "$src_ip" "$dst_ip" "$in_port" "$dst_port" ;;
-      udp) add_rule_iptable udp "$in_if" "$out_if" "$src_ip" "$dst_ip" "$in_port" "$dst_port" ;;
-      both)
-        add_rule_iptable tcp "$in_if" "$out_if" "$src_ip" "$dst_ip" "$in_port" "$dst_port"
-        add_rule_iptable udp "$in_if" "$out_if" "$src_ip" "$dst_ip" "$in_port" "$dst_port"
-        ;;
-    esac
-  done < "$RULES_DB"
+  lock_portfw
+  for_db_rules ensure_rule "$RULES_DB"
   persist_rules
-}
+)
 
 main_menu() {
   while true; do
